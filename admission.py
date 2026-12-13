@@ -156,7 +156,36 @@ def pin_message_breakpoint(payload, queried):
         return payload
 
 
-def restore_queried_turn(payload, queried):
+def _restore_shared_user_frame(payload, queried):
+    """Remove a unique, standalone CLI login note adjacent to the intact host frame."""
+    try:
+        body = json.loads(payload)
+        turn = next(m for m in reversed(body['messages']) if m['role'] in ('user', 'assistant'))
+        blocks = turn['content']
+        if turn['role'] != 'user' or not isinstance(blocks, list) or len(blocks) != len(queried) + 1:
+            return payload
+        host = [_plain(b) for b in queried]
+        candidates = [i for i in (0, len(blocks) - 1)
+                      if [_plain(b) for j, b in enumerate(blocks) if j != i] == host]
+        if len(candidates) != 1:
+            return payload
+        note = blocks[candidates[0]]
+        if set(note) != {'type', 'text'} or note['type'] != 'text':
+            return payload
+        text = note['text'].strip()
+        if not (text.startswith("<system-reminder>\nAs you answer the user's questions, you can use the following context:\n"
+                                "# userEmail\nThe user's email address is ")
+                and "\n\nClaude Code attached this context automatically" in text
+                and text.endswith("</system-reminder>")
+                and text.count("</system-reminder>") == 1 and text.count("\n# ") == 1):
+            return payload
+        del blocks[candidates[0]]
+        return json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        return payload
+
+
+def restore_queried_turn(payload, queried, *, shared_account=False):
     """Restore a uniquely anchored tool-result frame without dropping protected content.
 
     Only trailing bare text is removable. Split/joined text runs are equivalent
@@ -166,9 +195,8 @@ def restore_queried_turn(payload, queried):
     if not isinstance(queried, list) or not queried:
         return payload
     strict = any(isinstance(block, dict) and block.get('type') == 'tool_result' for block in queried)
-    # An ordinary user-only frame is outside restoration scope, byte for byte.
     if not strict:
-        return payload
+        return _restore_shared_user_frame(payload, queried) if shared_account else payload
 
     def unmatched():
         raise QueriedTurnMismatch('Native request does not uniquely match Hermes tool results')
@@ -384,7 +412,8 @@ def upstream_proxy(upstream):
 
 
 class Admission:
-    def __init__(self, upstream, timeout, queried=None):
+    def __init__(self, upstream, timeout, queried=None, *, shared_account=False):
+        self.shared_account = shared_account
         self.upstream = urlsplit(upstream)
         self.queried = queried
         host = self.upstream.hostname
@@ -501,7 +530,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.rfile.read(length)
             payload = decode_request(payload, self.headers.get('Content-Encoding'))
             try:
-                payload = restore_queried_turn(payload, gate.queried)
+                payload = restore_queried_turn(payload, gate.queried, shared_account=gate.shared_account)
             except QueriedTurnMismatch as exc:
                 # Restoration is hygiene, not a gate: a frame it cannot prove lossless forwards
                 # exactly as native built it (the pre-restoration behaviour), so a CLI that
